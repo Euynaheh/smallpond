@@ -2219,6 +2219,7 @@ class SqlEngineTask(ExecSqlQueryMixin, Task):
         "parquet_dictionary_encoding",
         "parquet_compression",
         "parquet_compression_level",
+        "use_gpu",
     )
 
     memory_overcommit_ratio = 0.9
@@ -2246,6 +2247,7 @@ class SqlEngineTask(ExecSqlQueryMixin, Task):
         memory_limit: int = None,
         cpu_overcommit_ratio: float = 1.0,
         memory_overcommit_ratio: float = 0.9,
+        use_gpu: bool = False,
     ) -> None:
         super().__init__(
             ctx,
@@ -2271,6 +2273,7 @@ class SqlEngineTask(ExecSqlQueryMixin, Task):
         self.parquet_dictionary_encoding = parquet_dictionary_encoding
         self.parquet_compression = parquet_compression
         self.parquet_compression_level = parquet_compression_level
+        self.use_gpu = use_gpu
 
     def __str__(self) -> str:
         return super().__str__() + f", sql_query=<{self.oneline_query[:100]}...>, udfs={self.udfs}, batched_processing={self.batched_processing}"
@@ -2303,6 +2306,27 @@ class SqlEngineTask(ExecSqlQueryMixin, Task):
 
         return True
 
+    @staticmethod
+    def _wrap_gpu_query(sql_query: str) -> str:
+        """Wrap a SQL query with gpu_processing() for GPU-accelerated execution via Sirius."""
+        escaped = sql_query.replace("'", "''")
+        return f"SELECT * FROM gpu_processing('{escaped}')"
+
+    def _materialize_views_for_gpu(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        input_views: List[str],
+    ) -> List[str]:
+        """Materialize read_parquet views into tables so Sirius can scan them.
+        Sirius crashes when scanning read_parquet views directly, and cannot
+        access TEMP tables from within gpu_processing()."""
+        gpu_tables = []
+        for view_name in input_views:
+            table_name = f"_gpu_{view_name}"
+            conn.sql(f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM {view_name}")
+            gpu_tables.append(table_name)
+        return gpu_tables
+
     def process_batch(
         self,
         batch_index: int,
@@ -2317,6 +2341,9 @@ class SqlEngineTask(ExecSqlQueryMixin, Task):
         else:
             dictionary_encoding_cfg = "DICTIONARY_ENCODING ({}),".format(", ".join(self.parquet_dictionary_encoding))
 
+        if self.use_gpu:
+            gpu_tables = self._materialize_views_for_gpu(conn, input_views)
+
         for query_index, sql_query in enumerate(self.sql_queries):
             last_query = query_index + 1 == len(self.sql_queries)
             output_filename = f"{self.output_filename}-{batch_index}.{query_index}"
@@ -2325,8 +2352,9 @@ class SqlEngineTask(ExecSqlQueryMixin, Task):
             if not self.per_thread_output:
                 output_path = os.path.join(output_path, f"{output_filename}.parquet")
 
+            format_views = gpu_tables if self.use_gpu else input_views
             sql_query = sql_query.format(
-                *input_views,
+                *format_views,
                 batch_index=batch_index,
                 query_index=query_index,
                 cpu_limit=self.cpu_limit,
@@ -2335,6 +2363,9 @@ class SqlEngineTask(ExecSqlQueryMixin, Task):
                 output_filename=output_filename,
                 **self.partition_infos_as_dict,
             )
+
+            if self.use_gpu:
+                sql_query = self._wrap_gpu_query(sql_query)
 
             if last_query and self.materialize_in_memory:
                 self.merge_metrics(
@@ -2362,7 +2393,10 @@ class SqlEngineTask(ExecSqlQueryMixin, Task):
       OVERWRITE_OR_IGNORE true)
       """
 
-            self.merge_metrics(self.exec_query(conn, f"EXPLAIN ANALYZE {sql_query}", enable_profiling=True))
+            if self.use_gpu:
+                self.exec_query(conn, sql_query, enable_profiling=False)
+            else:
+                self.merge_metrics(self.exec_query(conn, f"EXPLAIN ANALYZE {sql_query}", enable_profiling=True))
 
 
 class HashPartitionTask(PartitionProducerTask):

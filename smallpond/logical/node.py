@@ -61,6 +61,7 @@ from smallpond.logical.udf import (
     DuckDbExtensionContext,
     ExternalModuleContext,
     PythonUDFContext,
+    SiriusExtensionContext,
     UDFContext,
     UDFType,
     UserDefinedFunction,
@@ -149,6 +150,43 @@ class Context(object):
         """
         name = name or os.path.basename(extension_path)
         self.udfs[name] = DuckDbExtensionContext(name, extension_path)
+        return name
+
+    def create_sirius_extension(
+        self,
+        extension_path: str,
+        gpu_cache_size: str = "1 GB",
+        gpu_processing_size: str = "2 GB",
+        pinned_memory_size: str = None,
+        name: str = None,
+    ) -> str:
+        """
+        Load the Sirius GPU-accelerated DuckDB extension.
+
+        Sirius accelerates SQL queries by executing them on NVIDIA GPUs.
+        The extension is loaded and GPU memory buffers are initialized automatically.
+
+        Parameters
+        ----------
+        extension_path
+            Path to the Sirius DuckDB extension file (sirius.duckdb_extension).
+        gpu_cache_size
+            Size of GPU memory region for caching raw data, e.g. "1 GB".
+        gpu_processing_size
+            Size of GPU memory region for processing intermediates, e.g. "2 GB".
+        pinned_memory_size, optional
+            Size of pinned host memory for GPU transfers, e.g. "512 MB".
+        name, optional
+            Unique name for this extension context.
+
+        Returns
+        -------
+            The unique extension name.
+        """
+        name = name or "sirius"
+        self.udfs[name] = SiriusExtensionContext(
+            name, extension_path, gpu_cache_size, gpu_processing_size, pinned_memory_size
+        )
         return name
 
 
@@ -945,6 +983,11 @@ class SqlEngineNode(Node):
         memory_limit: Optional[int] = None,
         cpu_overcommit_ratio: float = 1.0,
         memory_overcommit_ratio: float = 0.9,
+        use_gpu: bool = False,
+        sirius_extension_path: Optional[str] = None,
+        gpu_cache_size: str = "1 GB",
+        gpu_processing_size: str = "2 GB",
+        gpu_pinned_memory_size: Optional[str] = None,
     ) -> None:
         """
         Construct a SqlEngineNode. See :func:`Node.__init__` to find comments on other parameters.
@@ -1016,6 +1059,20 @@ class SqlEngineNode(Node):
             The effective number of threads used by the SQL engine is: `cpu_limit * cpu_overcommit_ratio`.
         memory_overcommit_ratio, optional
             The effective size of memory used by the SQL engine is: `memory_limit * memory_overcommit_ratio`.
+        use_gpu, optional
+            If True, execute SQL queries on GPU via the Sirius extension.
+            Requires ``sirius_extension_path`` to be set (or previously registered via
+            ``ctx.create_sirius_extension()``).
+        sirius_extension_path, optional
+            Path to the Sirius DuckDB extension file (sirius.duckdb_extension).
+            When provided, the Sirius extension is automatically loaded and GPU buffers initialized.
+            Implies ``use_gpu=True``.
+        gpu_cache_size, optional
+            Size of GPU memory for caching raw data, e.g. "1 GB". Only used with Sirius.
+        gpu_processing_size, optional
+            Size of GPU memory for processing intermediates, e.g. "2 GB". Only used with Sirius.
+        gpu_pinned_memory_size, optional
+            Size of pinned host memory for GPU transfers. Only used with Sirius.
         """
 
         cpu_limit = cpu_limit or self.default_cpu_limit
@@ -1032,6 +1089,9 @@ class SqlEngineNode(Node):
                 stacklevel=3,
             )
 
+        if sirius_extension_path:
+            use_gpu = True
+
         assert isinstance(sql_query, str) or (isinstance(sql_query, Iterable) and all(isinstance(q, str) for q in sql_query))
         super().__init__(
             ctx,
@@ -1039,6 +1099,7 @@ class SqlEngineNode(Node):
             output_name,
             output_path,
             cpu_limit=cpu_limit,
+            gpu_limit=1 if use_gpu else 0,
             memory_limit=memory_limit,
         )
         self.sql_queries = [sql_query] if isinstance(sql_query, str) else list(sql_query)
@@ -1059,6 +1120,15 @@ class SqlEngineNode(Node):
                 else:
                     raise ValueError(f"invalid udf: {udf}")
             self.udfs.append(name)
+
+        self.use_gpu = use_gpu
+        if sirius_extension_path and "sirius" not in ctx.udfs:
+            sirius_name = ctx.create_sirius_extension(
+                sirius_extension_path, gpu_cache_size, gpu_processing_size, gpu_pinned_memory_size
+            )
+            self.udfs.append(sirius_name)
+        elif use_gpu and "sirius" in ctx.udfs and "sirius" not in self.udfs:
+            self.udfs.append("sirius")
 
         self.per_thread_output = per_thread_output
         self.materialize_output = materialize_output
@@ -1108,6 +1178,7 @@ class SqlEngineNode(Node):
             memory_limit=self.memory_limit,
             cpu_overcommit_ratio=self.cpu_overcommit_ratio,
             memory_overcommit_ratio=self.memory_overcommit_ratio,
+            use_gpu=self.use_gpu,
         )
 
     def spawn(self, *args, **kwargs) -> SqlEngineTask:

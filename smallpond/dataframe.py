@@ -91,6 +91,43 @@ class Session(SessionBase):
         plan = DataSourceNode(self._ctx, ArrowTableDataSet(table))
         return DataFrame(self, plan)
 
+    def init_sirius(
+        self,
+        extension_path: str,
+        gpu_cache_size: str = "1 GB",
+        gpu_processing_size: str = "2 GB",
+        pinned_memory_size: Optional[str] = None,
+    ):
+        """
+        Initialize the Sirius GPU-accelerated DuckDB extension for this session.
+
+        After calling this method, use ``use_gpu=True`` in :func:`partial_sql` to
+        execute SQL queries on GPU.
+
+        Parameters
+        ----------
+        extension_path
+            Path to the Sirius DuckDB extension file (sirius.duckdb_extension).
+        gpu_cache_size
+            Size of GPU memory for caching raw data, e.g. "1 GB".
+        gpu_processing_size
+            Size of GPU memory for processing intermediates, e.g. "2 GB".
+        pinned_memory_size, optional
+            Size of pinned host memory for GPU transfers.
+
+        Examples
+        --------
+        .. code-block::
+
+            sp = smallpond.init()
+            sp.init_sirius("/path/to/sirius.duckdb_extension", gpu_cache_size="2 GB", gpu_processing_size="4 GB")
+            df = sp.read_parquet("data/*.parquet")
+            df = sp.partial_sql("SELECT * FROM {0} WHERE col > 100", df, use_gpu=True)
+        """
+        self._ctx.create_sirius_extension(
+            extension_path, gpu_cache_size, gpu_processing_size, pinned_memory_size
+        )
+
     def partial_sql(self, query: str, *inputs: DataFrame, **kwargs) -> DataFrame:
         """
         Execute a SQL query on each partition of the input DataFrames.
@@ -107,6 +144,21 @@ class Session(SessionBase):
             a = sp.read_parquet("a/*.parquet").repartition(10, hash_by="id")
             b = sp.read_parquet("b/*.parquet").repartition(10, hash_by="id")
             c = sp.partial_sql("select * from {0} join {1} on a.id = b.id", a, b)
+
+        GPU-accelerated query via Sirius (after calling ``init_sirius()``):
+
+        .. code-block::
+
+            sp.init_sirius("/path/to/sirius.duckdb_extension")
+            c = sp.partial_sql("select * from {0} where col > 100", a, use_gpu=True)
+
+        Or specify the Sirius extension inline:
+
+        .. code-block::
+
+            c = sp.partial_sql("select * from {0}", a,
+                sirius_extension_path="/path/to/sirius.duckdb_extension",
+                gpu_cache_size="2 GB", gpu_processing_size="4 GB")
         """
 
         plan = SqlEngineNode(self._ctx, tuple(input.plan for input in inputs), query, **kwargs)

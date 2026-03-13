@@ -1,4 +1,5 @@
 import importlib
+import os
 import os.path
 from dataclasses import dataclass
 from enum import Enum
@@ -225,6 +226,72 @@ class DuckDbExtensionContext(UDFContext):
     def bind(self, conn: duckdb.DuckDBPyConnection):
         conn.load_extension(self.extension_path)
         # logger.debug(f"loaded duckdb extension at {self.extension_path}")
+
+
+class SiriusExtensionContext(DuckDbExtensionContext):
+    """
+    Loads the Sirius GPU-accelerated DuckDB extension and initializes GPU memory buffers.
+
+    Sirius provides GPU-accelerated SQL execution via NVIDIA GPUs. After loading the extension,
+    this context calls gpu_buffer_init() to allocate GPU memory regions for caching and processing.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        extension_path: str,
+        gpu_cache_size: str = "1 GB",
+        gpu_processing_size: str = "2 GB",
+        pinned_memory_size: Optional[str] = None,
+    ) -> None:
+        super().__init__(name, extension_path)
+        self.gpu_cache_size = gpu_cache_size
+        self.gpu_processing_size = gpu_processing_size
+        self.pinned_memory_size = pinned_memory_size
+        sirius_home = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.dirname(extension_path))
+        )))
+        self._sirius_lib_dir = os.path.join(sirius_home, ".pixi", "envs", "default", "lib")
+
+    def __str__(self) -> str:
+        return f"{self.name}@{self.extension_path}(cache={self.gpu_cache_size}, proc={self.gpu_processing_size})"
+
+    __repr__ = __str__
+
+    def _preload_sirius_deps(self):
+        """Pre-load Sirius's shared library dependencies via ctypes with RTLD_GLOBAL,
+        so that dlopen can resolve them when loading the extension."""
+        import ctypes
+        if not os.path.isdir(self._sirius_lib_dir):
+            return
+        dep_libs = [
+            "libcudart.so.13",
+            "libspdlog.so.1",
+            "libnuma.so.1",
+            "libconfig++.so.11",
+            "librapids_logger.so",
+            "librmm.so",
+            "libnvcomp.so.5",
+            "libkvikio.so",
+            "libcudf.so",
+        ]
+        for lib_name in dep_libs:
+            lib_path = os.path.join(self._sirius_lib_dir, lib_name)
+            if os.path.exists(lib_path):
+                ctypes.CDLL(lib_path, mode=ctypes.RTLD_GLOBAL)
+
+    def bind(self, conn: duckdb.DuckDBPyConnection):
+        self._preload_sirius_deps()
+        super().bind(conn)
+        if self.pinned_memory_size:
+            conn.execute(
+                f"CALL gpu_buffer_init('{self.gpu_cache_size}', '{self.gpu_processing_size}', "
+                f"pinned_memory_size => '{self.pinned_memory_size}')"
+            )
+        else:
+            conn.execute(
+                f"CALL gpu_buffer_init('{self.gpu_cache_size}', '{self.gpu_processing_size}')"
+            )
 
 
 @dataclass
